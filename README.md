@@ -39,13 +39,61 @@ pip install -r requirements.txt
 |------|--------|
 | **GE-Base (fast)** | Pretrained world / video backbone, e.g. from [Hugging Face · Genie-Envisioner](https://huggingface.co/agibot-world/Genie-Envisioner/tree/main). |
 | **LTX tokenizer + text encoder + VAE** | From [Lightricks/LTX-Video](https://huggingface.co/Lightricks/LTX-Video): `tokenizer`, `text_encoder`, `vae`, and `model_index.json` in **one directory**. You do **not** need the full LTX UNet weights if you only load GE-Base into `diffusion_model.model_path`. |
-| **LeRobot dataset** | LIBERO-style layout (parquet + videos + `meta/`). Convert from HDF5 with `scripts/convert_libero_hdf5_to_lerobot.py` / `scripts/convert_libero_data_to_lerobot.py`, or follow [LeRobot](https://github.com/huggingface/lerobot) conventions. |
+| **LeRobot dataset with masks** | LIBERO-style layout (parquet + videos + `meta/`) containing **both RGB and semantic-mask** fields (`image` / `image_mask`, `wrist_image` / `wrist_image_mask`). See [Section 3](#3-getting-the-mask-data-required-for-stage-1-training) for how to generate the masks. |
 
 Point these paths in the YAML files under `configs/ltx_model/` (see below).
 
 ---
 
-## 3. Config checklist (same idea as GE, fewer files)
+## 3. Getting the mask data (required for Stage-1 training)
+
+MWM is trained on **semantic masks**, not RGB pixels. Masks are used **only offline** as Stage-1 supervision — at deployment the policy runs on raw RGB. You therefore need a dataset where each RGB frame is paired with a **per-pixel semantic mask** for the robot arm / gripper and the task-relevant objects. The masks are then rendered into a fixed **color palette** (one color per semantic class) and encoded by the same video VAE as the RGB frames.
+
+There are two supported sources of masks, depending on whether you train in simulation or on a real robot.
+
+### 3.1 Simulation (LIBERO / RLBench) — render masks from the simulator
+
+The simulator can produce ground-truth instance segmentation for free, so **no external segmentation model is needed**.
+
+1. **Render LIBERO demos with segmentation.** Re-collect / re-render the LIBERO demonstrations with instance segmentation enabled. LIBERO (MuJoCo) supports this through the `camera_segmentations` rendering option and the `get_segmentation_of_interest()` helper in `LIBERO/libero/libero/envs/`. The resulting per-task HDF5 file should contain, under each `data/demo_*/obs` group:
+   - `agentview_rgb_2`, `eye_in_hand_rgb_2` — RGB observations (256×256),
+   - `agentview_mask`, `eye_in_hand_mask` — per-pixel **instance-id** masks,
+   - `mask_object_id` — a dict string mapping object name → instance id,
+   - `object_of_interest` — list of task-relevant object names.
+
+   You can inspect any HDF5 to confirm these keys exist with `python scripts/read_hdf5.py` (edit the path inside).
+
+2. **Convert HDF5 → LeRobot with colorized semantic masks.** `scripts/convert_libero_hdf5_to_lerobot.py` reads the instance masks, maps each semantic class to a fixed color (robot arm → cyan, gripper → orange, task objects → yellow, background → black; see `build_id2color` / `colorize_mask`), and writes a LeRobot dataset with the extra `image_mask` / `wrist_image_mask` fields alongside `image` / `wrist_image`:
+
+```bash
+python scripts/convert_libero_hdf5_to_lerobot.py \
+    --data_dir /path/to/libero/hdf5/files \
+    --output_dir /path/to/output/lerobot_dataset \
+    --repo_name libero/libero_object \
+    --fps 10
+```
+
+   To convert all four LIBERO suites at once, edit the paths in `scripts/batch_convert_libero.sh` and run `bash scripts/batch_convert_libero.sh`.
+
+> **Note.** `scripts/convert_libero_data_to_lerobot.py` converts the *RGB-only* RLDS release and does **not** produce masks; use `convert_libero_hdf5_to_lerobot.py` (above) whenever you need mask supervision.
+
+### 3.2 Real robot — annotate masks with RoboEngine
+
+For real-world data there is no simulator, so masks are generated **offline** with an external segmentation tool and used only as training labels:
+
+1. Collect RGB demonstrations (e.g. ~50 per task) with your multi-view cameras.
+2. Run **[RoboEngine](https://github.com/michaelyuancb/robo_engine)** to produce pixel-wise semantic masks for the robot arm, gripper, and task-relevant objects on every frame.
+3. Render those masks with the **same fixed color palette** used in `convert_libero_hdf5_to_lerobot.py` (so the VAE sees a consistent representation), then pack the RGB + mask streams into the LeRobot layout with the `image_mask` / `wrist_image_mask` fields. The simulation converter above is a good template for the field schema.
+
+At test time RoboEngine is **not** used — MWM consumes only raw multi-view RGB.
+
+### 3.3 How masks are consumed during training
+
+The dataset loader (`data/libero_dataset.py`) pairs each RGB camera key with its mask key via `valid_cam` / `valid_cam_mask` (by default it appends `_mask`, e.g. `image` → `image_mask`). Make sure your YAML `data.*.valid_cam` / `valid_cam_mask` keys match the field names written by the converter.
+
+---
+
+## 4. Config checklist (same idea as GE, fewer files)
 
 Before any `train.sh` run, edit the chosen config and set at least:
 
@@ -59,7 +107,7 @@ Statistic JSON for normalization: run `scripts/get_statistics.py`, or reuse `con
 
 ---
 
-## 4. Training (two stages — mirrors GE, minimal text)
+## 5. Training (two stages — mirrors GE, minimal text)
 
 MWM follows a two-stage protocol: **(1)** pretrain the mask-dynamics backbone to forecast future semantic mask latents with a flow-matching objective, then **(2)** train the diffusion policy head end-to-end (gradients from the action loss also refine the backbone so its predictive features become control-aligned). Semantic masks are used **only** as Stage-1 supervision targets — deployment uses raw RGB only.
 
@@ -87,7 +135,7 @@ Use `configs/ltx_model/calvin/action_model_calvin.yaml` for Calvin. For LIBERO-G
 
 ---
 
-## 5. Open-loop inference (validation plots)
+## 6. Open-loop inference (validation plots)
 
 ```bash
 bash scripts/infer.sh main.py \
@@ -101,7 +149,7 @@ bash scripts/infer.sh main.py \
 
 ---
 
-## 6. Closed-loop evaluation (simulation)
+## 7. Closed-loop evaluation (simulation)
 
 Scripts and benchmark numbers are documented in **`experiments/RUN.md`**.
 
@@ -112,7 +160,7 @@ The `LIBERO/` subtree provides the simulation environment code expected by the e
 
 ---
 
-## 7. Repository layout (high level)
+## 8. Repository layout (high level)
 
 ```
 configs/ltx_model/     # LIBERO + Calvin YAMLs (video / action)
@@ -127,7 +175,7 @@ main.py
 
 ---
 
-## 8. Citation
+## 9. Citation
 
 If you find this work useful, please cite **our paper** and the Genie Envisioner report:
 
@@ -149,7 +197,7 @@ If you find this work useful, please cite **our paper** and the Genie Envisioner
 
 ---
 
-## 9. Acknowledgments
+## 10. Acknowledgments
 
 - **[Genie-Envisioner](https://github.com/AgibotTech/Genie-Envisioner)** — upstream training/inference design, GE-Base weights, and documentation.
 - **[LTX-Video](https://github.com/Lightricks/LTX-Video)** — tokenizer, VAE, and architecture lineage.
