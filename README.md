@@ -10,13 +10,13 @@
 > Yunfan Lou, Xiaowei Chi, Xiaojie Zhang, Zezhong Qian, Chengxuan Li, Rongyu Zhang, Yaoxu Lyu, Guoyu Song, Chuyao Fu, Haoxuan Xu, Pengwei Wang, Shanghang Zhang
 > **ICML 2026** · [arXiv:2604.19683](https://arxiv.org/abs/2604.19683)
 
-**TL;DR.** Most video world models for robot control predict RGB pixels, which forces them to model nuisance variation (texture, lighting, background) and leads to brittle, appearance-driven policies. **MWM** instead predicts the evolution of **semantic masks**, imposing a *geometric information bottleneck* that captures contact-relevant dynamics while filtering out visual noise. Semantic supervision is used **only offline during training** — at test time MWM runs purely on raw multi-view **RGB**, with no external segmentation model. A mask-centric dynamics backbone is coupled to a diffusion policy head for robust end-to-end control. MWM achieves **98.3%** average success on LIBERO, **68.3%** on RLBench, and **67.5%** on a real Franka robot, substantially outperforming strong RGB-based world models while showing markedly better generalization under appearance shifts and visual token pruning.
+**TL;DR.** Most video world models for robot control predict RGB pixels, which forces them to model nuisance variation (texture, lighting, background) and leads to brittle, appearance-driven policies. **MWM** instead predicts the evolution of **semantic masks**, imposing a *geometric information bottleneck* that captures contact-relevant dynamics while filtering out visual noise. Semantic supervision is used **only offline during training** — at test time MWM runs purely on raw multi-view **RGB**, with no external segmentation model. A mask-centric dynamics backbone is coupled to a diffusion policy head for robust end-to-end control. MWM achieves **98.3%** average success on LIBERO and **68.3%** on RLBench, substantially outperforming strong RGB-based world models while showing markedly better robustness under visual token pruning.
 
 ---
 
 ## About this repository
 
-This is the official PyTorch implementation of MWM, built on the **Genie Envisioner** stack. Training and inference share the **same pipeline as [Genie-Envisioner](https://github.com/AgibotTech/Genie-Envisioner)** (LTX-Video backbone, action expert, flow matching): download GE-Base-style weights, prepare a **LeRobot** dataset, run **Stage-1 mask-dynamics pretraining**, then **Stage-2 action post-training**. This release is a **trimmed fork**: it keeps the LIBERO / Calvin experiments and core `models` / `runner` / `data` paths, and **omits** the heavier upstream extras (GE-Sim / Cosmos demos, web deployment server, generic multi-domain policy configs, etc.). For full platform features and long-form tutorials, see the upstream README.
+This is the official PyTorch implementation of MWM, built on the **Genie Envisioner** stack. Training and inference share the **same pipeline as [Genie-Envisioner](https://github.com/AgibotTech/Genie-Envisioner)** (LTX-Video backbone, action expert, flow matching): download GE-Base-style weights, prepare a **LeRobot** dataset, run **Stage-1 mask-dynamics pretraining**, then **Stage-2 action post-training**. This release is a **trimmed fork**: it keeps the LIBERO experiments and core `models` / `runner` / `data` paths, and **omits** the heavier upstream extras (GE-Sim / Cosmos demos, web deployment server, generic multi-domain policy configs, etc.). For full platform features and long-form tutorials, see the upstream README.
 
 ---
 
@@ -49,9 +49,7 @@ Point these paths in the YAML files under `configs/ltx_model/` (see below).
 
 MWM is trained on **semantic masks**, not RGB pixels. Masks are used **only offline** as Stage-1 supervision — at deployment the policy runs on raw RGB. You therefore need a dataset where each RGB frame is paired with a **per-pixel semantic mask** for the robot arm / gripper and the task-relevant objects. The masks are then rendered into a fixed **color palette** (one color per semantic class) and encoded by the same video VAE as the RGB frames.
 
-There are two supported sources of masks, depending on whether you train in simulation or on a real robot.
-
-### 3.1 Simulation (LIBERO / RLBench) — render masks from the simulator
+### 3.1 Render masks from the LIBERO simulator
 
 The simulator can produce ground-truth instance segmentation for free, so **no external segmentation model is needed**.
 
@@ -77,17 +75,7 @@ python scripts/convert_libero_hdf5_to_lerobot.py \
 
 > **Note.** `scripts/convert_libero_data_to_lerobot.py` converts the *RGB-only* RLDS release and does **not** produce masks; use `convert_libero_hdf5_to_lerobot.py` (above) whenever you need mask supervision.
 
-### 3.2 Real robot — annotate masks with RoboEngine
-
-For real-world data there is no simulator, so masks are generated **offline** with an external segmentation tool and used only as training labels:
-
-1. Collect RGB demonstrations (e.g. ~50 per task) with your multi-view cameras.
-2. Run **[RoboEngine](https://github.com/michaelyuancb/robo_engine)** to produce pixel-wise semantic masks for the robot arm, gripper, and task-relevant objects on every frame.
-3. Render those masks with the **same fixed color palette** used in `convert_libero_hdf5_to_lerobot.py` (so the VAE sees a consistent representation), then pack the RGB + mask streams into the LeRobot layout with the `image_mask` / `wrist_image_mask` fields. The simulation converter above is a good template for the field schema.
-
-At test time RoboEngine is **not** used — MWM consumes only raw multi-view RGB.
-
-### 3.3 How masks are consumed during training
+### 3.2 How masks are consumed during training
 
 The dataset loader (`data/libero_dataset.py`) pairs each RGB camera key with its mask key via `valid_cam` / `valid_cam_mask` (by default it appends `_mask`, e.g. `image` → `image_mask`). Make sure your YAML `data.*.valid_cam` / `valid_cam_mask` keys match the field names written by the converter.
 
@@ -103,7 +91,7 @@ Before any `train.sh` run, edit the chosen config and set at least:
 - **Stage 1 (mask dynamics):** `diffusion_model.model_path` → GE-Base (or compatible) checkpoint.
 - **Stage 2 (action policy):** `diffusion_model.model_path` → your **Stage-1 mask-dynamics** checkpoint.
 
-Statistic JSON for normalization: run `scripts/get_statistics.py`, or reuse `configs/ltx_model/libero/libero_all.json` / `configs/ltx_model/calvin/stats_calvin_rel.json` and point `stat_file` in the YAML to that path.
+Statistic JSON for normalization: run `scripts/get_statistics.py`, or reuse `configs/ltx_model/libero/libero_all.json` and point `stat_file` in the YAML to that path.
 
 ---
 
@@ -119,8 +107,6 @@ Trains the mask-centric world model on your robot / cameras so the latent dynami
 bash scripts/train.sh main.py configs/ltx_model/libero/video_model_libero.yaml
 ```
 
-Use `configs/ltx_model/calvin/video_model_calvin.yaml` for Calvin.
-
 ### Stage 2 — Action post-training (mask-guided diffusion policy)
 
 Starting from the Stage-1 checkpoint, enables action prediction (`return_action: true`, `train_mode: action_full`, `action_expert: true` in the diffusion config).
@@ -129,7 +115,7 @@ Starting from the Stage-1 checkpoint, enables action prediction (`return_action:
 bash scripts/train.sh main.py configs/ltx_model/libero/action_model_libero.yaml
 ```
 
-Use `configs/ltx_model/calvin/action_model_calvin.yaml` for Calvin. For LIBERO-Goal style setups, see `action_model_libero_goal.yaml` if applicable.
+For LIBERO-Goal style setups, see `action_model_libero_goal.yaml` if applicable.
 
 `scripts/train.sh` wraps `torchrun` on all visible GPUs (same pattern as Genie-Envisioner).
 
@@ -153,8 +139,11 @@ bash scripts/infer.sh main.py \
 
 Scripts and benchmark numbers are documented in **`experiments/RUN.md`**.
 
-- **LIBERO:** edit checkpoint paths in `experiments/eval_libero.sh`, align `configs/ltx_model/libero/action_model_libero.yaml`, then `bash experiments/eval_libero.sh`.
-- **Calvin:** same for `experiments/eval_calvin.sh` and `configs/ltx_model/calvin/action_model_calvin.yaml`.
+Edit checkpoint paths in `experiments/eval_libero.sh`, align `configs/ltx_model/libero/action_model_libero.yaml`, then run:
+
+```bash
+bash experiments/eval_libero.sh
+```
 
 The `LIBERO/` subtree provides the simulation environment code expected by the eval scripts.
 
@@ -163,7 +152,7 @@ The `LIBERO/` subtree provides the simulation environment code expected by the e
 ## 8. Repository layout (high level)
 
 ```
-configs/ltx_model/     # LIBERO + Calvin YAMLs (video / action)
+configs/ltx_model/     # LIBERO YAMLs (video / action)
 data/                  # Dataset adapters (e.g. LeRobot LIBERO)
 experiments/           # eval_*.py, eval_*.sh, RUN.md
 models/                # LTX transformer, pipeline, VAE, etc.
